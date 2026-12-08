@@ -1,0 +1,42 @@
+{
+  "name": "askfirst-cli",
+  "version": "0.1.0",
+  "description": "Ask a human on Telegram before Claude Code or Codex runs a risky action.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "askfirst": "dist/src/cli.js"
+  },
+  "files": [
+    "dist/src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.17"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepare": "npm run build",
+    "test": "npm run build && node --test dist/test/rules.test.js dist/test/install.test.js dist/test/check-e2e.test.js",
+    "prepublishOnly": "npm test"
+  },
+  "keywords": [
+    "claude-code",
+    "codex",
+    "hooks",
+    "pretooluse",
+    "approval",
+    "telegram",
+    "ai-agent",
+    "safety"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PranavTechie/askfirst.git"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "typescript": "^5.5.0"
+  }
+}

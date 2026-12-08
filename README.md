@@ -1,1 +1,273 @@
-# askfirst
+# AskFirst
+
+AskFirst is a small open-source CLI that checks risky actions from AI coding agents (**Claude Code** and **Codex**) *before they run*. When one matches, it sends you a Telegram message with **Approve** and **Reject** buttons and waits for your answer.
+
+```
+⚠️ AskFirst: approval needed
+
+Agent: Claude Code
+Tool: Bash
+Folder: /home/me/shop
+Why: git push --force / -f / +refspec / --mirror, and git reset --hard
+
+Command: git push --force origin main
+
+Request 3f9a1c0be27d · auto-reject at 14:05:00 (~5 min)
+        [ ✅ Approve ]  [ ❌ Reject ]
+```
+
+Everything that does not match a rule passes silently, and the agent's own permission system decides as usual. AskFirst never approves anything on the agent's behalf. An approval only means AskFirst stops objecting.
+
+> **AskFirst is a safety net, not a sandbox.** It cannot prevent every harmful action. See [What it cannot catch](#what-it-cannot-catch). Use it together with read-only database credentials, backups, version control and your agent's own permission settings.
+
+## How it works
+
+AskFirst installs itself as a `PreToolUse` [hook](https://code.claude.com/docs/en/hooks) in Claude Code and a `PreToolUse` [hook](https://developers.openai.com/codex/hooks) in Codex. The agent runs `askfirst check` before every tool call and passes the call as JSON on stdin.
+
+1. AskFirst turns the call into a list of *actions*: shell commands, file reads, file writes, and MCP tool calls.
+2. If the command runs a local script (`bash x.sh`, `./x.sh`, `python x.py`, `node x.js`, `pwsh -File x.ps1`, `cmd /c x.bat`, `npm run <name>` / `yarn <name>` / `pnpm <name>`), AskFirst reads that file or `package.json` script and checks its contents too. It checks up to 3 levels of nesting.
+3. The actions are matched against the rules in `~/.askfirst/config.json`.
+4. **No match:** AskFirst exits 0 with no output, so nothing changes.
+5. **Match:** AskFirst sends a redacted summary to Telegram and waits.
+   - **Approve:** exit 0 with no decision. The agent's normal permission flow continues, so it may still ask you itself.
+   - **Reject, timeout, network error, bad input, or internal error:** exit code 2. Both agents treat that as "block this tool call" and show the reason to the model.
+
+### Two requests at the same time
+
+Telegram allows only one reader of a bot's updates at a time, but several hook processes can be waiting at once (two agents, or parallel tool calls). AskFirst handles this like so:
+
+- Each waiting process writes a pending record (`~/.askfirst/pending/<id>.json`) holding a random nonce and the Telegram message id.
+- Exactly one process holds `~/.askfirst/poller.lock` and reads updates. It writes each decision into the file for the request it belongs to. If that process ends or dies, another waiting process takes over.
+- A button press counts only if **all** of these hold:
+  - It comes from the configured chat ID. In a private chat, it must also come from that user.
+  - It carries that request's nonce.
+  - It was pressed on that request's own message.
+  - It arrives before the deadline, while the requesting process is still alive.
+- The first valid answer wins. Later presses get "Already decided".
+
+This behaviour is covered by an automated test against a fake Telegram server. The test includes presses from another chat, another user, a button replayed on another message, and a forged nonce.
+
+## Requirements
+
+- Node.js 18.17 or newer, with `node` on your `PATH`. The hook command is `node "<path>/cli.js" check ...`.
+- Windows, macOS or Linux.
+- A Telegram account and a **dedicated** bot from [@BotFather](https://t.me/BotFather). The bot must not have a webhook, and no other program may read its updates.
+- Claude Code and/or Codex.
+  - For full fail-closed behaviour you need **Claude Code 2.1.295+** and **Codex 0.173.0+**. See [Safety behaviour](#safety-behaviour).
+
+## Install
+
+AskFirst is not published to npm yet. The name `askfirst` is already taken on npm, so the package is named `askfirst-cli`. The command is `askfirst`.
+
+Install from GitHub. This builds the TypeScript during install:
+
+```sh
+npm install -g github:PranavTechie/askfirst
+```
+
+Or from a clone:
+
+```sh
+git clone https://github.com/PranavTechie/askfirst
+cd askfirst
+npm install
+npm test
+npm install -g .
+```
+
+Install it **globally**, not through `npx`. The hook points at the installed `cli.js`, and the npx cache can be deleted at any time.
+
+## Set up
+
+```sh
+askfirst init
+```
+
+`init` does the following:
+
+1. Asks for the bot token and checks it with `getMe`. It refuses a bot that has a webhook.
+2. Asks for your chat ID, or detects it: leave it empty, send any message to the bot, and press Enter.
+3. **Sends a test message.** If that fails, nothing is installed.
+4. Saves `~/.askfirst/config.json`. It keeps your existing rules unless you pass `--reset-rules`.
+5. Installs the hook for each agent it finds (`~/.claude`, `~/.codex`, or the `claude`/`codex` binaries):
+   - **Claude Code:** `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`).
+   - **Codex:** `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`).
+   - A timestamped backup (`*.askfirst-backup-<time>`) is written first. The hook is **merged** into your existing hooks. A file that is not valid JSON is left untouched.
+   - `onFailure: "block"` is added only if the installed agent version supports it.
+
+Non-interactive form:
+
+```sh
+askfirst init --token "$BOT_TOKEN" --chat-id 123456789 --agents claude,codex --timeout 300
+```
+
+You can also pass the token and chat ID through the `ASKFIRST_TELEGRAM_BOT_TOKEN` and `ASKFIRST_TELEGRAM_CHAT_ID` environment variables.
+
+### Codex: trust the hook
+
+Codex skips new or changed hooks until you trust them. **Until you do, Codex is not protected.** After `askfirst init`:
+
+1. Start Codex.
+2. Open `/hooks`.
+3. Review the AskFirst hook and trust it.
+
+Run `/hooks` again after every `askfirst init`, because re-running init rewrites the hook.
+
+### Claude Code
+
+Start a new session after `init` and check `/hooks` to see the AskFirst `PreToolUse` hook.
+
+### Timeouts
+
+The approval wait defaults to **300 s**. The hook timeout written into the agent config is the approval wait **+ 60 s**. That way AskFirst always answers ("blocked: no approval") before the agent would kill the hook. If you edit `approvalTimeoutSeconds` by hand, run `askfirst init` again so the hook timeout follows. AskFirst also never waits longer than `hookTimeoutSeconds - 30`.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `askfirst init` | Set up Telegram, send a test message, install hooks |
+| `askfirst test "rm -rf build"` | Show whether a command would be sent for approval. Nothing is run or sent |
+| `askfirst test --read .env` / `--write PATH` / `--mcp server__tool --args '{...}'` / `--tool NAME --input '{...}'` | Same check for file reads, file writes, MCP calls, or any tool |
+| `askfirst log [-n 50] [--json]` | Recent decisions (approved, rejected, timeout, error, not-configured) |
+| `askfirst uninstall [--agents claude,codex] [--purge]` | Remove **only** AskFirst's hooks, with a backup first. `--purge` also deletes `~/.askfirst` |
+| `askfirst check --agent claude-code\|codex` | The hook itself. Not for manual use |
+
+## Default rules
+
+All rules are regular expressions in `~/.askfirst/config.json`. You can edit, disable (`"enabled": false`) or add rules there. Each check states which kinds of actions it applies to: `shell`, `file_read`, `file_write`, `mcp`, `other`.
+
+| Rule id | Catches (examples) |
+| --- | --- |
+| `recursive-or-force-delete` | `rm -rf`, `rm -r`, `rm --force`, `Remove-Item -Recurse/-Force` (and aliases), `rd /s`, `rmdir /s`, `del /s /q /f`, `find -delete`, `find -exec rm`, `git clean -f`, `shred`, `rimraf`, `shutil.rmtree`, `fs.rmSync(..., {recursive: true})`, `os.RemoveAll`, `mkfs`, `dd of=/dev/...` |
+| `sql-destructive` | `DROP TABLE/DATABASE/SCHEMA/...`, `TRUNCATE`, `DELETE FROM`, `dropdb`, `FLUSHALL`, `db.x.deleteMany(`, `prisma migrate reset`, `--force-reset`, `rails db:drop`, `manage.py flush`. Applies to shell commands **and MCP tool arguments** |
+| `git-force-push-or-hard-reset` | `git push --force`, `-f`, `--force-with-lease`, `+refspec`, `--mirror`, and `git reset --hard` |
+| `secrets-access` | Any read, write or mention of `.env` / `.env.*` (but not `.env.example`, `.sample` or `.template`), `.envrc`, private keys (`id_rsa`, `*.pem`, `*.key`, `*.p12`, ...), `~/.ssh/`, `~/.aws/credentials`, `.netrc`, `.npmrc`, `.git-credentials`, `credentials.json`, service-account JSON, `~/.kube/config`, `secrets.yml` |
+| `production-deploy` | `vercel --prod`, `netlify deploy --prod`, `fly deploy`, `git push heroku/production`, `kubectl`/`helm` changes mentioning prod, `terraform`/`tofu apply/destroy`, `pulumi up`, `cdk deploy`, `serverless`/`firebase`/`eb deploy`, `wrangler deploy`, `gcloud ... deploy`, `railway up`, `npm`/`cargo`/`gem` publish, `deploy ... prod` |
+| `protect-askfirst` | Anything touching `~/.askfirst`, writes to `.claude/settings*.json`, `managed-settings.json`, `.codex/hooks.json`/`config.toml`/`requirements.toml`, `disableAllHooks`, `--dangerously-bypass-hook-trust`, `askfirst uninstall/init`, `npm uninstall askfirst-cli`, killing `node` processes, and AskFirst's own install directory. The install-directory check is always on, even if you delete the rule |
+
+Tools that are checked:
+
+- **Claude Code:**
+  - `Bash` and `PowerShell` (as commands, plus the scripts they run)
+  - `Read`, `Grep` (as file reads)
+  - `Write`, `Edit`, `MultiEdit`, `NotebookEdit` (as file writes)
+  - `WebFetch` (URL only)
+  - every `mcp__*` tool (tool name and all argument values)
+- **Codex:**
+  - `Bash`, including unified exec (as commands, plus the scripts they run)
+  - `apply_patch` (the file paths in the patch headers, as file writes)
+  - every `mcp__*` tool
+
+Every other tool passes without checks. That includes `Glob`, `Task`, `TodoWrite`, `WebSearch`, and Codex's other function tools.
+
+## Safety behaviour
+
+| Situation | Result |
+| --- | --- |
+| No rule matches | Passes silently. The agent's own permissions apply |
+| You press Approve | Passes to the agent's own permission flow |
+| You press Reject | **Blocked** |
+| No answer before the deadline | **Blocked**. The message is edited to say so |
+| Telegram unreachable when sending; 3 failed polls in a row; any API error | **Blocked** |
+| AskFirst hits an internal error, unreadable input, or a broken config | **Blocked** (exit 2). A broken config or invalid regex makes AskFirst fall back to the default rules and block every match until you fix it |
+| No notifier configured | Matched actions are **blocked** |
+| The hook process cannot start (e.g. `node` missing) or is killed by the agent | **Blocked only with `onFailure: "block"`**, which needs Claude Code ≥ 2.1.295 / Codex ≥ 0.173.0. On older versions the agent **lets the action run**. `askfirst init` tells you which case you are in |
+
+Sources:
+
+- **Claude Code:** the [hooks reference](https://code.claude.com/docs/en/hooks) documents:
+  - exit 2 blocks a `PreToolUse` call
+  - other exit codes and timeouts do *not* block unless `onFailure: "block"` is set ("Requires Claude Code v2.1.295 or later")
+  - command hooks default to a 600 s timeout
+- **Codex:**
+  - [docs](https://developers.openai.com/codex/hooks):
+    - exit 2 blocks
+    - default timeout 600 s
+    - hooks must be trusted in `/hooks`
+  - `onFailure` is not on the docs page yet. It was added in openai/codex PR #62831 and first shipped in `rust-v0.173.0`.
+
+## Privacy and secrets
+
+- **No file contents are ever sent.** For file tools, only the path is sent. For `apply_patch`, only the file paths. For scripts, only the script path. MCP arguments named `content`, `text`, `body`, `patch`, `new_string`, etc. are shown as `[omitted]`. Heredoc bodies are removed from commands.
+- Commands, paths and MCP arguments are **redacted** before they are sent to Telegram or written to the log. The redaction covers:
+  - API keys (OpenAI, Anthropic, GitHub, GitLab, Slack, AWS, Google, Stripe, npm)
+  - JWTs, Bearer/Basic tokens, Telegram bot tokens
+  - passwords in URLs
+  - `--password`/`--token` style flags and `mysql -p...`
+  - `KEY=value` pairs with secret-looking names
+  - long random strings
+  - PEM private keys
+- Long commands are truncated.
+- Your bot token is stored in plain text in `~/.askfirst/config.json`, written with mode `0600` (owner-only on macOS/Linux; on Windows the file inherits your user profile's permissions). The default `protect-askfirst` rule asks before an agent reads or changes it.
+- The log (`~/.askfirst/log.jsonl`) records only matched actions: redacted summary, rule ids, decision and wait time. It rotates at 5 MB.
+
+## What it cannot catch
+
+Please read this before relying on AskFirst.
+
+- **Pattern matching is not understanding.** AskFirst does not parse shell or understand programs. These slip past easily:
+  - variables (`X=-rf; rm $X dir`)
+  - aliases, functions, string building, `eval`
+  - base64 piped to a shell
+  - deletes written in a language or API the rules don't list
+  - compiled binaries
+
+  The only decoding it does is PowerShell `-EncodedCommand`.
+- **Indirect execution.** A harmless-looking command can run harmful code that AskFirst never sees:
+  - `npm test`, `make`, `cargo build`, git hooks, test fixtures, Docker entrypoints
+  - scripts downloaded at runtime
+  - programs that generate commands
+
+  Script scanning only follows direct, local, existing script files and `package.json` scripts (3 levels, 2 MB per file). It does not follow Makefiles, `just`, task runners, imports, or modules.
+- **Time of check vs. time of use.** A script can change between the check and the run.
+- **Tools the hooks don't see.**
+  - Codex documents that hosted tools (e.g. web search) and "some specialized tool paths" skip the hook path.
+  - Claude Code `Glob` and other non-listed tools are not checked.
+  - `Grep` over a folder that *contains* `.env` is not caught unless the path or glob names it.
+  - For MCP tools, AskFirst only sees the arguments, not what the server does with them.
+- **Hooks can be off.** If any of these happen, AskFirst never runs and cannot tell you:
+  - Codex hooks are not trusted in `/hooks`, or were changed and need re-trust
+  - `disableAllHooks` or `[features] hooks = false` is set
+  - an admin enforces managed-only hooks
+  - you start an agent with `--dangerously-bypass-hook-trust` or a settings override
+  - you run an agent that doesn't support hooks
+- **Old agent versions fail open on hook crashes.** See [Safety behaviour](#safety-behaviour).
+- **Same OS user.** The agent runs as you. AskFirst protects the obvious paths to its own config and hooks, but a determined process with your permissions can get around it. It is not a sandbox or a security boundary.
+- **You approve what you see.** The Telegram summary is redacted and may be truncated. If you approve something you didn't read carefully, it runs.
+- **Group chats.** If you use a group chat ID, any member of the group can press Approve.
+- **Redaction is best effort.** Unusual secret formats can still appear in a message or the log.
+- **Telegram is a dependency.** If Telegram is down, matched actions are blocked, which stops the agent. That is on purpose.
+- **False positives.** Some harmless commands match, e.g. `docker rm -f`, or an `echo` that mentions `rm -rf`. Edit the rules to fit your work.
+
+**Recommendations:**
+
+- Give agents **read-only database credentials**.
+- Keep **backups** and use version control.
+- Keep production credentials off development machines.
+- Use the agent's own permission modes and sandboxing.
+- Treat AskFirst as one extra layer, not the only one.
+
+## Uninstall
+
+```sh
+askfirst uninstall          # removes only AskFirst's hook entries (backup first)
+askfirst uninstall --purge  # also deletes ~/.askfirst (config, log, state)
+npm uninstall -g askfirst-cli
+```
+
+In Codex, `/hooks` will no longer list the hook.
+
+## Development
+
+```sh
+npm install
+npm test     # builds, then runs unit tests and end-to-end hook tests against a fake Telegram server
+```
+
+The only runtime dependency is Node's standard library. Dev dependencies are `typescript` and `@types/node`.
+
+The notification channel sits behind a small interface (`src/notify/types.ts`: `verify`, `sendTest`, `requestApproval`). Only Telegram is implemented.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
