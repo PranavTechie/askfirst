@@ -161,7 +161,7 @@ export async function cmdInit(opts: InitOptions, out: Out): Promise<number> {
     const entry = cliEntryPath();
     if (/[\\/]_npx[\\/]/.test(entry)) {
       out("WARNING: AskFirst is running from the npx cache. That folder can be deleted at any time, which breaks the hook.");
-      out("         Install it globally first: npm install -g askfirst-cli");
+      out("         Install it globally first: npm install -g https://github.com/PranavTechie/askfirst/archive/refs/heads/main.tar.gz");
     }
     let ok = true;
     for (const t of selected) ok = installFor(t, cfg, out) && ok;

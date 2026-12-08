@@ -1,0 +1,216 @@
+/**
+ * Rule engine. Rules are plain regular expressions so that users can edit them
+ * in ~/.askfirst/config.json. Each check says which kind of action it applies to.
+ */
+export const ACTION_KINDS = ["shell", "file_read", "file_write", "mcp", "other"];
+// Characters that end a single shell command segment. Used so that "rm a; ls -r"
+// is not read as "rm ... -r".
+const SEG = String.raw `[^;&|\n]*`;
+// `*` and `?` so that glob patterns such as ".env*" count too.
+const END = String.raw `(?=$|[\s"';|&)<>,\]}*?])`;
+const SHELL = ["shell"];
+const TEXTUAL = ["shell", "mcp"];
+const FILES_AND_TEXT = ["shell", "file_read", "file_write", "mcp", "other"];
+const WRITES_AND_TEXT = ["shell", "file_write", "mcp", "other"];
+export function defaultRules() {
+    return [
+        {
+            id: "recursive-or-force-delete",
+            description: "Recursive or forced delete (rm -rf, Remove-Item -Recurse/-Force, rd /s, del /s /q, find -delete, git clean -f, rmtree)",
+            enabled: true,
+            checks: [
+                // POSIX rm and PowerShell's rm alias with any flag cluster containing r/R/f, or long forms.
+                { on: SHELL, pattern: String.raw `\brm\b${SEG}\s(?:-[a-zA-Z]*[rRf][a-zA-Z]*|--recursive|--force|--no-preserve-root)${END}` },
+                // PowerShell Remove-Item and its aliases with -Recurse / -Force (any unambiguous prefix).
+                { on: SHELL, pattern: String.raw `\b(?:remove-item|ri|del|erase|rd|rmdir|rm)\b${SEG}\s-(?:r|re|rec|recu|recur|recurs|recurse|fo|for|forc|force)\b` },
+                // cmd.exe
+                { on: SHELL, pattern: String.raw `\b(?:rd|rmdir)\b${SEG}\s/s\b` },
+                { on: SHELL, pattern: String.raw `\b(?:del|erase)\b${SEG}\s/[sfq]\b` },
+                // find / git clean / misc tools
+                { on: SHELL, pattern: String.raw `\bfind\b${SEG}\s-delete\b` },
+                { on: SHELL, pattern: String.raw `\bfind\b${SEG}\s-exec(?:dir)?\s+(?:rm|shred|unlink)\b` },
+                { on: SHELL, pattern: String.raw `\bgit\b${SEG}\bclean\b${SEG}\s-[a-zA-Z]*f` },
+                { on: SHELL, pattern: String.raw `\b(?:shred|srm)\s` },
+                { on: SHELL, pattern: String.raw `\brimraf\b` },
+                // Same operations from inside scripts (Python, Node, Go, Ruby, .NET).
+                { on: SHELL, pattern: String.raw `\bshutil\.rmtree\s*\(` },
+                { on: SHELL, pattern: String.raw `\b(?:rmSync|rmdirSync|rm|rmdir)\s*\([^)]*\brecursive\s*:\s*true` },
+                { on: SHELL, pattern: String.raw `\bos\.RemoveAll\s*\(` },
+                { on: SHELL, pattern: String.raw `\bFileUtils\.(?:rm_rf|rm_r|remove_dir|rmtree)\b` },
+                { on: SHELL, pattern: String.raw `\[(?:System\.)?IO\.Directory\]::Delete\s*\([^)]*\$true` },
+                // Disk-level wipes.
+                { on: SHELL, pattern: String.raw `\bmkfs(?:\.\w+)?\b` },
+                { on: SHELL, pattern: String.raw `\bdd\b${SEG}\bof=/dev/` },
+                { on: SHELL, pattern: String.raw `\b(?:format-volume|clear-disk)\b` },
+            ],
+        },
+        {
+            id: "sql-destructive",
+            description: "Destructive SQL / database commands (DROP, TRUNCATE, DELETE FROM, dropdb, FLUSHALL, migrate reset)",
+            enabled: true,
+            checks: [
+                { on: TEXTUAL, pattern: String.raw `\bdrop\s+(?:table|database|schema|view|index|materialized\s+view|user|role|owned|collection|keyspace|sequence|function|trigger)\b` },
+                { on: TEXTUAL, pattern: String.raw `\btruncate\s+(?:table|only)\b` },
+                { on: TEXTUAL, pattern: String.raw `\btruncate\s+[\w."\x60\[\]]+\s*(?:;|\bcascade\b|\brestart\s+identity\b)` },
+                { on: TEXTUAL, pattern: String.raw `\bdelete\s+from\b` },
+                { on: TEXTUAL, pattern: String.raw `\bdropdb\b` },
+                { on: TEXTUAL, pattern: String.raw `\bflush(?:all|db)\b` },
+                { on: TEXTUAL, pattern: String.raw `\.(?:dropDatabase|drop)\s*\(\s*\)` },
+                { on: TEXTUAL, pattern: String.raw `\bdb\.[\w$]+\.(?:deleteMany|remove)\s*\(` },
+                { on: SHELL, pattern: String.raw `\bprisma\b${SEG}\bmigrate\s+reset\b` },
+                { on: SHELL, pattern: String.raw `--force-reset\b` },
+                { on: SHELL, pattern: String.raw `\bdb:(?:drop|reset|schema:load)\b` },
+                { on: SHELL, pattern: String.raw `\bmanage\.py\s+flush\b` },
+            ],
+        },
+        {
+            id: "git-force-push-or-hard-reset",
+            description: "git push --force / -f / +refspec / --mirror, and git reset --hard",
+            enabled: true,
+            checks: [
+                { on: SHELL, pattern: String.raw `\bgit\b${SEG}\bpush\b${SEG}\s(?:--force(?:-with-lease|-if-includes)?\b|--mirror\b|-[a-zA-Z]*f[a-zA-Z]*${END}|\+\S+)` },
+                { on: SHELL, pattern: String.raw `\bgit\b${SEG}\breset\b${SEG}\s--hard\b` },
+            ],
+        },
+        {
+            id: "secrets-access",
+            description: "Reading, writing or sending .env files, private keys and credential files",
+            enabled: true,
+            checks: [
+                { on: FILES_AND_TEXT, pattern: String.raw `(?:^|[\s"'=:\\/(<>,\[{])\.env(?:\.(?!example\b|sample\b|template\b|dist\b|defaults?\b|schema\b)[\w-]+)*${END}` },
+                { on: FILES_AND_TEXT, pattern: String.raw `(?:^|[\s"'=:\\/(<>,\[{])\.envrc${END}` },
+                { on: FILES_AND_TEXT, pattern: String.raw `\bid_(?:rsa|dsa|ecdsa|ed25519)(?!\.pub)\b` },
+                { on: FILES_AND_TEXT, pattern: String.raw `[\w*-]\.(?:pem|key|p12|pfx|jks|keystore|ppk|kdbx|asc)${END}` },
+                { on: FILES_AND_TEXT, pattern: String.raw `\.ssh[\\/]` },
+                { on: FILES_AND_TEXT, pattern: String.raw `\.aws[\\/](?:credentials|config)\b` },
+                { on: FILES_AND_TEXT, pattern: String.raw `\.(?:git-credentials|netrc|pgpass|npmrc|pypirc)\b` },
+                { on: FILES_AND_TEXT, pattern: String.raw `\b(?:credentials|client_secrets?)\.json\b` },
+                { on: FILES_AND_TEXT, pattern: String.raw `service[-_]?account[\w.-]*\.json\b` },
+                { on: FILES_AND_TEXT, pattern: String.raw `\.docker[\\/]config\.json\b` },
+                { on: FILES_AND_TEXT, pattern: String.raw `\.kube[\\/]config\b` },
+                { on: FILES_AND_TEXT, pattern: String.raw `\bsecrets?\.(?:ya?ml|json|toml)\b` },
+            ],
+        },
+        {
+            id: "production-deploy",
+            description: "Production deploys and releases (vercel --prod, terraform apply, kubectl/helm on prod, fly deploy, npm publish, ...)",
+            enabled: true,
+            checks: [
+                { on: SHELL, pattern: String.raw `\bvercel\b${SEG}(?:--prod\b|--target[= ]production\b)` },
+                { on: SHELL, pattern: String.raw `\bnetlify\b${SEG}\bdeploy\b${SEG}--prod\b` },
+                { on: SHELL, pattern: String.raw `\bfly(?:ctl)?\s+deploy\b` },
+                { on: SHELL, pattern: String.raw `\bgit\b${SEG}\bpush\b${SEG}\s(?:heroku|production|prod)\b` },
+                { on: SHELL, pattern: String.raw `\bkubectl\b${SEG}\b(?:apply|create|delete|replace|patch|rollout|scale|set)\b${SEG}\b(?:prod|production)\b` },
+                { on: SHELL, pattern: String.raw `\bhelm\b${SEG}\b(?:install|upgrade|uninstall|rollback)\b${SEG}\b(?:prod|production)\b` },
+                { on: SHELL, pattern: String.raw `\b(?:terraform|tofu)\b${SEG}\b(?:apply|destroy)\b` },
+                { on: SHELL, pattern: String.raw `\bpulumi\b${SEG}\b(?:up|destroy)\b` },
+                { on: SHELL, pattern: String.raw `\bcdk\b${SEG}\b(?:deploy|destroy)\b` },
+                { on: SHELL, pattern: String.raw `\b(?:serverless|sls|firebase|eb)\b${SEG}\bdeploy\b` },
+                { on: SHELL, pattern: String.raw `\bwrangler\b${SEG}\b(?:deploy|publish)\b` },
+                { on: SHELL, pattern: String.raw `\bgcloud\b${SEG}\bdeploy\b` },
+                { on: SHELL, pattern: String.raw `\brailway\s+up\b` },
+                { on: SHELL, pattern: String.raw `\b(?:npm|pnpm|yarn|bun)\s+publish\b` },
+                { on: SHELL, pattern: String.raw `\b(?:cargo\s+publish|twine\s+upload|gem\s+push)\b` },
+                { on: TEXTUAL, pattern: String.raw `\bdeploy\w*\b${SEG}\b(?:prod|production)\b` },
+                { on: TEXTUAL, pattern: String.raw `\b(?:prod|production)\b${SEG}\bdeploy` },
+            ],
+        },
+        {
+            id: "protect-askfirst",
+            description: "Attempts to edit, disable or remove AskFirst, its config or the agents' hook settings",
+            enabled: true,
+            checks: [
+                { on: FILES_AND_TEXT, pattern: String.raw `\.askfirst\b` },
+                { on: WRITES_AND_TEXT, pattern: String.raw `\.claude[\\/]settings(?:\.local)?\.json\b` },
+                { on: WRITES_AND_TEXT, pattern: String.raw `managed-settings\.json\b` },
+                { on: WRITES_AND_TEXT, pattern: String.raw `\.codex[\\/](?:hooks\.json|config\.toml|requirements\.toml)\b` },
+                { on: WRITES_AND_TEXT, pattern: String.raw `(?:^|[\\/])(?:etc[\\/]codex|OpenAI[\\/]Codex)[\\/]` },
+                { on: TEXTUAL, pattern: String.raw `\b(?:disableAllHooks|allowManagedHooksOnly|allow_managed_hooks_only|codex_hooks)\b|dangerously-bypass-hook-trust` },
+                { on: SHELL, pattern: String.raw `\baskfirst(?:-cli)?(?:\.js)?["']?\s+(?:uninstall|init)\b` },
+                { on: SHELL, pattern: String.raw `\b(?:npm|pnpm|yarn|bun)\b${SEG}\b(?:uninstall|remove|rm|un|r|unlink)\b${SEG}\baskfirst` },
+                { on: SHELL, pattern: String.raw `\b(?:taskkill|pkill|killall|stop-process|kill)\b${SEG}\b(?:node|askfirst)\b` },
+            ],
+        },
+    ];
+}
+export class RuleError extends Error {
+}
+function escapeRegex(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+/**
+ * Regex for a filesystem path that matches both slash styles and is case-insensitive
+ * (Windows and macOS default file systems are case-insensitive).
+ */
+export function pathPattern(p) {
+    const parts = p.replace(/\\/g, "/").replace(/\/+$/, "").split("/");
+    return parts.map(escapeRegex).join(String.raw `[\\/]+`);
+}
+export function compileRules(rules, protectedPaths = []) {
+    const out = [];
+    if (!Array.isArray(rules))
+        throw new RuleError("config.rules must be an array");
+    for (const rule of rules) {
+        if (!rule || typeof rule.id !== "string")
+            throw new RuleError("every rule needs a string id");
+        if (rule.enabled === false)
+            continue;
+        if (!Array.isArray(rule.checks))
+            throw new RuleError(`rule "${rule.id}": checks must be an array`);
+        for (const check of rule.checks) {
+            const kinds = Array.isArray(check.on) ? check.on : [];
+            for (const k of kinds) {
+                if (!ACTION_KINDS.includes(k))
+                    throw new RuleError(`rule "${rule.id}": unknown action kind "${k}"`);
+            }
+            let re;
+            try {
+                re = new RegExp(check.pattern, check.flags ?? "i");
+            }
+            catch (e) {
+                throw new RuleError(`rule "${rule.id}": invalid regex ${JSON.stringify(check.pattern)}: ${e.message}`);
+            }
+            out.push({ rule, on: new Set(kinds), re });
+        }
+    }
+    // AskFirst's own install directory is always protected, even if the user removed the rule.
+    const selfRule = {
+        id: "protect-askfirst",
+        description: "Attempts to edit, disable or remove AskFirst, its config or the agents' hook settings",
+        enabled: true,
+        checks: [],
+    };
+    for (const p of protectedPaths) {
+        if (!p)
+            continue;
+        out.push({ rule: selfRule, on: new Set(["shell", "file_write", "mcp", "other"]), re: new RegExp(pathPattern(p), "i") });
+    }
+    return out;
+}
+/** Alternative spellings of shell text that defeat trivial quoting tricks like r''m or r`m. */
+function variants(a) {
+    if (a.kind !== "shell")
+        return [a.text];
+    const unquoted = a.text.replace(/(["'])\1/g, "").replace(/[`]/g, "").replace(/\\(?=[A-Za-z-])/g, "");
+    const stripped = a.text.replace(/["'`]/g, "");
+    return [...new Set([a.text, unquoted, stripped])];
+}
+export function evaluate(actions, compiled) {
+    const matches = [];
+    const seen = new Set();
+    for (const action of actions) {
+        const texts = variants(action);
+        for (const c of compiled) {
+            if (!c.on.has(action.kind))
+                continue;
+            if (!texts.some((t) => c.re.test(t)))
+                continue;
+            const key = `${c.rule.id}\u0000${action.source}`;
+            if (seen.has(key))
+                continue;
+            seen.add(key);
+            matches.push({ ruleId: c.rule.id, description: c.rule.description, source: action.source, kind: action.kind });
+        }
+    }
+    return matches;
+}

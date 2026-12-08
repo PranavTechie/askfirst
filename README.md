@@ -16,7 +16,14 @@ Request 3f9a1c0be27d · auto-reject at 14:05:00 (~5 min)
         [ ✅ Approve ]  [ ❌ Reject ]
 ```
 
-Everything that does not match a rule passes silently, and the agent's own permission system decides as usual. AskFirst never approves anything on the agent's behalf. An approval only means AskFirst stops objecting.
+Everything that does not match a rule passes silently, and the agent's own permission system decides as usual.
+
+**Approving on Telegram does not override the agent's own permission checks.** AskFirst only ever adds a "no". It never answers "allow" to the agent. After you approve, Claude Code or Codex still applies its own permission rules and mode, so it may still ask you in the terminal or deny the action itself.
+
+## Status
+
+- **Claude Code:** the full flow (`init`, hook, Telegram approve/reject) has been tested on **Windows**. macOS and Linux have not been tested with a real agent yet.
+- **Codex:** support is **experimental and untested**. The hook config follows the Codex docs and source, but it has not been run against a real Codex install.
 
 > **AskFirst is a safety net, not a sandbox.** It cannot prevent every harmful action. See [What it cannot catch](#what-it-cannot-catch). Use it together with read-only database credentials, backups, version control and your agent's own permission settings.
 
@@ -29,7 +36,7 @@ AskFirst installs itself as a `PreToolUse` [hook](https://code.claude.com/docs/e
 3. The actions are matched against the rules in `~/.askfirst/config.json`.
 4. **No match:** AskFirst exits 0 with no output, so nothing changes.
 5. **Match:** AskFirst sends a redacted summary to Telegram and waits.
-   - **Approve:** exit 0 with no decision. The agent's normal permission flow continues, so it may still ask you itself.
+   - **Approve:** exit 0 with no decision. This does **not** override the agent's own permission checks. The agent's normal permission flow continues, so it may still ask you or deny the action itself.
    - **Reject, timeout, network error, bad input, or internal error:** exit code 2. Both agents treat that as "block this tool call" and show the reason to the model.
 
 ### Two requests at the same time
@@ -59,23 +66,35 @@ This behaviour is covered by an automated test against a fake Telegram server. T
 
 AskFirst is not published to npm yet. The name `askfirst` is already taken on npm, so the package is named `askfirst-cli`. The command is `askfirst`.
 
-Install from GitHub. This builds the TypeScript during install:
+Install from GitHub with the tarball URL. The compiled JavaScript is committed in `dist/src`, so nothing is built during install:
 
 ```sh
-npm install -g github:PranavTechie/askfirst
+npm install -g https://github.com/PranavTechie/askfirst/archive/refs/heads/main.tar.gz
 ```
 
-Or from a clone:
+Or from a clone, by packing it first:
 
 ```sh
 git clone https://github.com/PranavTechie/askfirst
 cd askfirst
 npm install
 npm test
-npm install -g .
+npm pack
+npm install -g ./askfirst-cli-0.1.0.tgz
 ```
 
-Install it **globally**, not through `npx`. The hook points at the installed `cli.js`, and the npx cache can be deleted at any time.
+Then check it works:
+
+```sh
+askfirst --version
+askfirst test "rm -rf build"
+```
+
+Notes:
+
+- **Do not use `npm install -g github:PranavTechie/askfirst`.** With current npm (seen on npm 11.6.2), a global install from a *git* URL can leave `node_modules/askfirst-cli` as a link to a temporary clone in npm's cache. That clone is deleted afterwards, and `askfirst` then fails with `MODULE_NOT_FOUND ... dist/src/cli.js`. This is an npm problem ([npm/cli#3692](https://github.com/npm/cli/issues/3692)). The tarball URL above avoids it.
+- `npm install -g .` from a clone also works, but npm links to the clone folder. If you move or delete the clone, the hook breaks. Use `npm pack` instead.
+- Install it **globally**, not through `npx`. The hook points at the installed `cli.js`, and the npx cache can be deleted at any time.
 
 ## Set up
 
@@ -104,6 +123,8 @@ askfirst init --token "$BOT_TOKEN" --chat-id 123456789 --agents claude,codex --t
 You can also pass the token and chat ID through the `ASKFIRST_TELEGRAM_BOT_TOKEN` and `ASKFIRST_TELEGRAM_CHAT_ID` environment variables.
 
 ### Codex: trust the hook
+
+> Codex support is **experimental and untested** with a real Codex install. Check `askfirst log` and try a harmless matched command (for example `askfirst test` first, then ask Codex to run `git reset --hard` in a scratch repo) before you rely on it.
 
 Codex skips new or changed hooks until you trust them. **Until you do, Codex is not protected.** After `askfirst init`:
 
@@ -165,7 +186,7 @@ Every other tool passes without checks. That includes `Glob`, `Task`, `TodoWrite
 | Situation | Result |
 | --- | --- |
 | No rule matches | Passes silently. The agent's own permissions apply |
-| You press Approve | Passes to the agent's own permission flow |
+| You press Approve | Passes to the agent's own permission flow. It does **not** override the agent's permission checks, so the agent may still ask or deny |
 | You press Reject | **Blocked** |
 | No answer before the deadline | **Blocked**. The message is edited to say so |
 | Telegram unreachable when sending; 3 failed polls in a row; any API error | **Blocked** |
@@ -263,6 +284,8 @@ In Codex, `/hooks` will no longer list the hook.
 npm install
 npm test     # builds, then runs unit tests and end-to-end hook tests against a fake Telegram server
 ```
+
+The compiled output in `dist/src` is committed, so that installing from the GitHub tarball needs no build step. After changing anything in `src/`, run `npm run build` and commit the updated `dist/src` together with the source.
 
 The only runtime dependency is Node's standard library. Dev dependencies are `typescript` and `@types/node`.
 
