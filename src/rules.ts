@@ -3,9 +3,21 @@
  * in ~/.askfirst/config.json. Each check says which kind of action it applies to.
  */
 
-export type ActionKind = "shell" | "file_read" | "file_write" | "mcp" | "other";
+/**
+ * shell:      one command that would actually execute, rendered from its argv (quoted text with
+ *             spaces is joined with "␣", known data arguments are "…").
+ * code:       program text given to an interpreter (bash -c, node -e, python -c, psql -c, scripts,
+ *             heredocs fed to a shell), or raw text AskFirst could not parse with confidence.
+ * file_read / file_write: paths used by file tools.
+ * mcp:        MCP tool name plus all argument values.
+ * other:      e.g. WebFetch URL.
+ */
+export type ActionKind = "shell" | "code" | "file_read" | "file_write" | "mcp" | "other";
 
-export const ACTION_KINDS: readonly ActionKind[] = ["shell", "file_read", "file_write", "mcp", "other"];
+export const ACTION_KINDS: readonly ActionKind[] = ["shell", "code", "file_read", "file_write", "mcp", "other"];
+
+/** Version of the default rule set. Bumped when kinds or default patterns change meaning. */
+export const RULES_VERSION = 2;
 
 export interface RuleCheck {
   /** Action kinds this pattern is tested against. */
@@ -30,6 +42,8 @@ export interface Action {
   text: string;
   /** Where this text came from, e.g. "command", "script /repo/deploy.sh". Never contains file contents. */
   source: string;
+  /** Rule ids that must not match this action (e.g. rm of a directory proven to come from mktemp -d). */
+  exempt?: string[];
 }
 
 export interface RuleMatch {
@@ -45,10 +59,10 @@ const SEG = String.raw`[^;&|\n]*`;
 // `*` and `?` so that glob patterns such as ".env*" count too.
 const END = String.raw`(?=$|[\s"';|&)<>,\]}*?])`;
 
-const SHELL: ActionKind[] = ["shell"];
-const TEXTUAL: ActionKind[] = ["shell", "mcp"];
-const FILES_AND_TEXT: ActionKind[] = ["shell", "file_read", "file_write", "mcp", "other"];
-const WRITES_AND_TEXT: ActionKind[] = ["shell", "file_write", "mcp", "other"];
+const SHELL: ActionKind[] = ["shell", "code"];
+const TEXTUAL: ActionKind[] = ["shell", "code", "mcp"];
+const FILES_AND_TEXT: ActionKind[] = ["shell", "code", "file_read", "file_write", "mcp", "other"];
+const WRITES_AND_TEXT: ActionKind[] = ["shell", "code", "file_write", "mcp", "other"];
 
 export function defaultRules(): Rule[] {
   return [
@@ -223,14 +237,14 @@ export function compileRules(rules: Rule[], protectedPaths: string[] = []): Comp
   };
   for (const p of protectedPaths) {
     if (!p) continue;
-    out.push({ rule: selfRule, on: new Set<ActionKind>(["shell", "file_write", "mcp", "other"]), re: new RegExp(pathPattern(p), "i") });
+    out.push({ rule: selfRule, on: new Set<ActionKind>(["shell", "code", "file_write", "mcp", "other"]), re: new RegExp(pathPattern(p), "i") });
   }
   return out;
 }
 
 /** Alternative spellings of shell text that defeat trivial quoting tricks like r''m or r`m. */
 function variants(a: Action): string[] {
-  if (a.kind !== "shell") return [a.text];
+  if (a.kind !== "code") return [a.text];
   const unquoted = a.text.replace(/(["'])\1/g, "").replace(/[`]/g, "").replace(/\\(?=[A-Za-z-])/g, "");
   const stripped = a.text.replace(/["'`]/g, "");
   return [...new Set([a.text, unquoted, stripped])];
@@ -243,6 +257,7 @@ export function evaluate(actions: Action[], compiled: CompiledCheck[]): RuleMatc
     const texts = variants(action);
     for (const c of compiled) {
       if (!c.on.has(action.kind)) continue;
+      if (action.exempt?.includes(c.rule.id)) continue;
       if (!texts.some((t) => c.re.test(t))) continue;
       const key = `${c.rule.id}\u0000${action.source}`;
       if (seen.has(key)) continue;

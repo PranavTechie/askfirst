@@ -13,7 +13,8 @@ function rulesFor(tool: string, input: unknown, agent: "claude-code" | "codex" =
   const ex = extract(agent, { tool_name: tool, tool_input: input, cwd });
   return [...new Set(evaluate(ex.actions, compiled).map((m) => m.ruleId))];
 }
-const sh = (command: string) => rulesFor("Bash", { command });
+// Neutral cwd so that package.json scripts of this repo are not followed.
+const sh = (command: string) => rulesFor("Bash", { command }, "claude-code", os.tmpdir());
 
 test("risky shell commands are matched", () => {
   const cases: Array<[string, string]> = [

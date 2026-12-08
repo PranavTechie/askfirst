@@ -2,16 +2,18 @@
  * Rule engine. Rules are plain regular expressions so that users can edit them
  * in ~/.askfirst/config.json. Each check says which kind of action it applies to.
  */
-export const ACTION_KINDS = ["shell", "file_read", "file_write", "mcp", "other"];
+export const ACTION_KINDS = ["shell", "code", "file_read", "file_write", "mcp", "other"];
+/** Version of the default rule set. Bumped when kinds or default patterns change meaning. */
+export const RULES_VERSION = 2;
 // Characters that end a single shell command segment. Used so that "rm a; ls -r"
 // is not read as "rm ... -r".
 const SEG = String.raw `[^;&|\n]*`;
 // `*` and `?` so that glob patterns such as ".env*" count too.
 const END = String.raw `(?=$|[\s"';|&)<>,\]}*?])`;
-const SHELL = ["shell"];
-const TEXTUAL = ["shell", "mcp"];
-const FILES_AND_TEXT = ["shell", "file_read", "file_write", "mcp", "other"];
-const WRITES_AND_TEXT = ["shell", "file_write", "mcp", "other"];
+const SHELL = ["shell", "code"];
+const TEXTUAL = ["shell", "code", "mcp"];
+const FILES_AND_TEXT = ["shell", "code", "file_read", "file_write", "mcp", "other"];
+const WRITES_AND_TEXT = ["shell", "code", "file_write", "mcp", "other"];
 export function defaultRules() {
     return [
         {
@@ -183,13 +185,13 @@ export function compileRules(rules, protectedPaths = []) {
     for (const p of protectedPaths) {
         if (!p)
             continue;
-        out.push({ rule: selfRule, on: new Set(["shell", "file_write", "mcp", "other"]), re: new RegExp(pathPattern(p), "i") });
+        out.push({ rule: selfRule, on: new Set(["shell", "code", "file_write", "mcp", "other"]), re: new RegExp(pathPattern(p), "i") });
     }
     return out;
 }
 /** Alternative spellings of shell text that defeat trivial quoting tricks like r''m or r`m. */
 function variants(a) {
-    if (a.kind !== "shell")
+    if (a.kind !== "code")
         return [a.text];
     const unquoted = a.text.replace(/(["'])\1/g, "").replace(/[`]/g, "").replace(/\\(?=[A-Za-z-])/g, "");
     const stripped = a.text.replace(/["'`]/g, "");
@@ -202,6 +204,8 @@ export function evaluate(actions, compiled) {
         const texts = variants(action);
         for (const c of compiled) {
             if (!c.on.has(action.kind))
+                continue;
+            if (action.exempt?.includes(c.rule.id))
                 continue;
             if (!texts.some((t) => c.re.test(t)))
                 continue;

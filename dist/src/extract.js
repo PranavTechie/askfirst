@@ -1,9 +1,7 @@
 import path from "node:path";
 import os from "node:os";
-import { findScripts } from "./scripts.js";
+import { analyzeCommand } from "./analyze.js";
 import { stripHeredocs } from "./redact.js";
-const MAX_SCRIPT_DEPTH = 3;
-const MAX_SCRIPTS = 25;
 // Argument names whose values are file contents or large text bodies. Never shown.
 const CONTENT_KEYS = /^(?:content|contents|text|body|data|file_text|new_string|old_string|new_str|old_str|patch|diff|source|code|edits|cell|new_source|payload|blob|bytes|base64)$/i;
 function str(v) {
@@ -16,51 +14,17 @@ function normPath(p, cwd) {
     const abs = path.isAbsolute(q) ? q : path.resolve(cwd, q);
     return abs.replace(/\\/g, "/");
 }
-/** PowerShell -EncodedCommand payloads are base64 UTF-16LE. Decode them so rules can see inside. */
-function decodeEncodedPowerShell(command) {
-    const out = [];
-    const re = /\s-(?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+["']?([A-Za-z0-9+/=]{8,})/gi;
-    for (const m of command.matchAll(re)) {
-        try {
-            const decoded = Buffer.from(m[1], "base64").toString("utf16le");
-            if (decoded.trim())
-                out.push(decoded);
-        }
-        catch {
-            /* not base64 */
-        }
-    }
-    return out;
+/** Quote one argv element for a POSIX shell. */
+function shQuote(s) {
+    return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`;
 }
-function shellActions(command, cwd, scanScripts) {
-    const actions = [{ kind: "shell", text: command, source: "command" }];
-    for (const decoded of decodeEncodedPowerShell(command)) {
-        actions.push({ kind: "shell", text: decoded, source: "decoded PowerShell -EncodedCommand" });
-    }
-    const scripts = [];
-    if (!scanScripts)
-        return { actions, scripts };
-    const seen = new Set();
-    const queue = [{ text: command, cwd, depth: 0 }];
-    while (queue.length && seen.size < MAX_SCRIPTS) {
-        const item = queue.shift();
-        if (item.depth >= MAX_SCRIPT_DEPTH)
-            continue;
-        for (const ref of findScripts(item.text, item.cwd)) {
-            const key = `${ref.label}`;
-            if (seen.has(key))
-                continue;
-            seen.add(key);
-            scripts.push(ref.label);
-            actions.push({ kind: "shell", text: ref.text, source: ref.label });
-            queue.push({ text: ref.text, cwd: item.cwd, depth: item.depth + 1 });
-            // Scripts often call siblings relative to their own directory.
-            const dir = path.dirname(ref.file);
-            if (dir !== item.cwd)
-                queue.push({ text: ref.text, cwd: dir, depth: item.depth + 1 });
-        }
-    }
-    return { actions, scripts };
+function dialectsFor(agent, tool) {
+    if (tool === "PowerShell")
+        return ["powershell"];
+    // Codex runs shell commands through PowerShell on Windows in many setups; check both readings.
+    if (agent === "codex" && process.platform === "win32")
+        return ["bash", "powershell"];
+    return ["bash"];
 }
 /** A short, content-free description of MCP / unknown tool arguments. */
 export function describeArgs(input, depth = 0) {
@@ -128,13 +92,16 @@ export function extract(agent, payload, opts = {}) {
         const c = input.command;
         if (typeof c === "string")
             return c;
+        // argv arrays (e.g. ["bash", "-lc", "..."]) keep their word boundaries.
         if (Array.isArray(c))
-            return c.map(String).join(" ");
+            return c.map((x) => shQuote(String(x))).join(" ");
         return undefined;
     };
     if (tool === "Bash" || tool === "PowerShell" || tool === "shell" || tool === "local_shell" || tool === "exec_command") {
         const command = shellCommand() ?? str(input.cmd) ?? "";
-        const r = shellActions(command, cwd, scanScripts);
+        const r = scanScripts
+            ? analyzeCommand(command, Array.isArray(input.command) ? ["bash"] : dialectsFor(agent, tool), cwd)
+            : { actions: [{ kind: "code", text: command, source: "command" }], scripts: [] };
         actions.push(...r.actions);
         summary.push(`Command: ${stripHeredocs(command)}`);
         for (const s of r.scripts)
@@ -187,6 +154,5 @@ export function extract(agent, payload, opts = {}) {
     }
     // Every other tool (Glob, Task, TodoWrite, WebSearch, Codex function tools, ...) produces
     // no actions and passes silently.
-    void agent;
     return { tool, cwd, actions, summary };
 }

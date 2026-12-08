@@ -31,7 +31,11 @@ Everything that does not match a rule passes silently, and the agent's own permi
 
 AskFirst installs itself as a `PreToolUse` [hook](https://code.claude.com/docs/en/hooks) in Claude Code and a `PreToolUse` [hook](https://developers.openai.com/codex/hooks) in Codex. The agent runs `askfirst check` before every tool call and passes the call as JSON on stdin.
 
-1. AskFirst turns the call into a list of *actions*: shell commands, file reads, file writes, and MCP tool calls.
+1. AskFirst turns the call into a list of *actions*: shell commands, code, file reads, file writes, and MCP tool calls.
+   - Shell commands are **parsed** (quotes, `$(...)`, pipes, `&&`, heredocs, redirects; a simpler PowerShell reading for the PowerShell tool). Rules see each command that would actually run, one at a time.
+   - Text that is only data is not matched: arguments of `echo`/`printf`/`Write-Output`/`Write-Host`, `git commit -m`/`--message`/`--grep`, `gh --title`/`--body`, `grep`/`rg` patterns, the arguments of `askfirst test`, and heredocs written to a file (`cat > notes.md <<'EOF'`).
+   - Code that a command hands to an interpreter **is** checked: `bash -c`, `sh -c`, `cmd /c`, `powershell -Command`/`-EncodedCommand`, `eval`, `node -e`, `python -c`, `ruby -e`, `perl -e`, `psql -c`, `mysql -e`, `sqlite3 db 'SQL'`, `ssh host 'cmd'`, `docker exec ... cmd`, `xargs`/`sudo`/`env`/`timeout` wrappers, heredocs or pipes into a shell or interpreter, and files written then run in the same command.
+   - If the parser is unsure (syntax error, a command name built from variables, an unknown command runner, too deep nesting), AskFirst falls back to matching the raw text, as it did before.
 2. If the command runs a local script (`bash x.sh`, `./x.sh`, `python x.py`, `node x.js`, `pwsh -File x.ps1`, `cmd /c x.bat`, `npm run <name>` / `yarn <name>` / `pnpm <name>`), AskFirst reads that file or `package.json` script and checks its contents too. It checks up to 3 levels of nesting.
 3. The actions are matched against the rules in `~/.askfirst/config.json`.
 4. **No match:** AskFirst exits 0 with no output, so nothing changes.
@@ -155,7 +159,15 @@ The approval wait defaults to **300 s**. The hook timeout written into the agent
 
 ## Default rules
 
-All rules are regular expressions in `~/.askfirst/config.json`. You can edit, disable (`"enabled": false`) or add rules there. Each check states which kinds of actions it applies to: `shell`, `file_read`, `file_write`, `mcp`, `other`.
+All rules are regular expressions in `~/.askfirst/config.json`. You can edit, disable (`"enabled": false`) or add rules there. Each check states which kinds of actions it applies to:
+
+- `shell`: one executed command, as parsed (data arguments are replaced by `…`).
+- `code`: code given to an interpreter (`bash -c`, `node -e`, `psql -c`, ...), the contents of scanned scripts, and the raw command whenever the parser is unsure.
+- `file_read`, `file_write`, `mcp`, `other`.
+
+**One built-in exemption.** `recursive-or-force-delete` stays silent for a plain `rm -r`/`rm -rf` only when *every* target is exactly `"$VAR"` and `VAR` was set earlier in the **same command** from `mktemp -d` (`d=$(mktemp -d) && ... ; rm -rf "$d"`, also inside `trap '...' EXIT`). Anything else still asks: unquoted `$d`, `"$d/sub"`, `"$d"/*`, an extra target, a reassigned variable, a conditional assignment (`cd x && d=$(mktemp -d)`), a subshell, `mktemp` without `-d` or with `-u` or a relative template, `sudo` or other wrappers, a function named `mktemp`/`rm` or a PATH change in the same command, or a variable from an earlier tool call.
+
+**Upgrading from 0.1 configs.** Configs now carry `"rulesVersion": 2`. If your rules are still the untouched 0.1 defaults, they are replaced with the new defaults automatically. If you edited them, your rules are kept and every check on `shell` also gets `code`, so nothing you protected before is lost.
 
 | Rule id | Catches (examples) |
 | --- | --- |
@@ -226,14 +238,21 @@ Sources:
 
 Please read this before relying on AskFirst.
 
-- **Pattern matching is not understanding.** AskFirst does not parse shell or understand programs. These slip past easily:
-  - variables (`X=-rf; rm $X dir`)
-  - aliases, functions, string building, `eval`
+- **Pattern matching is not understanding.** AskFirst parses shell syntax but does not run or understand programs. These slip past easily:
+  - variables (`X=-rf; rm $X dir`), `eval "$CMD"`
+  - aliases, functions or PATH changes made in an **earlier** tool call or in your shell rc files
   - base64 piped to a shell
   - deletes written in a language or API the rules don't list
   - compiled binaries
 
-  The only decoding it does is PowerShell `-EncodedCommand`.
+  The only decoding it does is PowerShell `-EncodedCommand` and bash `$'...'`.
+- **Risks added by the shell parser (since rules version 2).** Treating some text as data means AskFirst trusts its reading of the command:
+  - Arguments of `echo`, `printf`, `Write-Output`, git `-m`/`--grep`, gh `--title`/`--body`, grep patterns, and `askfirst test` are never checked. If `echo` or `git` is shadowed by a function or alias defined in the same command, AskFirst notices and checks the raw text. It cannot see one defined earlier or a different binary on your PATH.
+  - A quoted, multi-word string passed to a command runner AskFirst doesn't know (for example `screen -X stuff`, `at`, `crontab`, or an unfamiliar remote CLI's `-c`) is treated as one opaque argument and not matched.
+  - A file written and then run indirectly in the same command (for example `sh -c "$(cat x.sh)"`) is not followed.
+  - The `mktemp` exemption assumes `mktemp` and `rm` are the real programs.
+  - PowerShell reading is simpler than bash. Method calls, scriptblocks, and loops often fall back to raw-text matching (which asks more, not less).
+  - The parser follows bash. zsh-only or rare syntax may be read differently from your real shell.
 - **Indirect execution.** A harmless-looking command can run harmful code that AskFirst never sees:
   - `npm test`, `make`, `cargo build`, git hooks, test fixtures, Docker entrypoints
   - scripts downloaded at runtime
