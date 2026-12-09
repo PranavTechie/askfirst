@@ -207,7 +207,27 @@ export function pathPattern(p: string): string {
   return parts.map(escapeRegex).join(String.raw`[\\/]+`);
 }
 
-export function compileRules(rules: Rule[], protectedPaths: string[] = []): CompiledCheck[] {
+/**
+ * Programs, APIs and MCP tools that can synthesise mouse or keyboard input, and so could press
+ * Approve on the desktop popup. Always checked while the desktop provider is active.
+ */
+export const DESKTOP_INPUT_PATTERNS: Array<{ on: ActionKind[]; pattern: string }> = [
+  {
+    on: ["shell", "code", "mcp"],
+    pattern: String.raw`\b(?:xdotool|ydotool|wtype|xte|dotool|cliclick|nircmd(?:c)?|autohotkey\w*|AutoIt3?\w*|pyautogui|pynput|robotjs|nut-tree|nut-js|enigo|SendKeys|SendInput|SendWait|keybd_event|mouse_event|SetCursorPos|UIAutomation\w*|AutomationElement|InvokePattern|AppActivate|user32(?:\.dll)?|System[\s␣]+Events|osascript|wscript|cscript|Accessibility\.framework|CGEventPost|CGEventCreate\w*|AXUIElement\w*|atspi|pyatspi|ldtp|dogtail|uinput|evemu\S*)\b`,
+  },
+  {
+    on: ["mcp"],
+    pattern: String.raw`^mcp__\S*(?:computer[-_]?use|computer[-_]?control|computer__|mouse|keyboard|autogui|ui[-_]?automation|desktop[-_]?automation)`,
+  },
+];
+
+export interface CompileOptions {
+  /** Ask before anything that could click the desktop approval popup. */
+  guardDesktopInput?: boolean;
+}
+
+export function compileRules(rules: Rule[], protectedPaths: string[] = [], opts: CompileOptions = {}): CompiledCheck[] {
   const out: CompiledCheck[] = [];
   if (!Array.isArray(rules)) throw new RuleError("config.rules must be an array");
   for (const rule of rules) {
@@ -238,6 +258,15 @@ export function compileRules(rules: Rule[], protectedPaths: string[] = []): Comp
   for (const p of protectedPaths) {
     if (!p) continue;
     out.push({ rule: selfRule, on: new Set<ActionKind>(["shell", "code", "file_write", "mcp", "other"]), re: new RegExp(pathPattern(p), "i") });
+  }
+  if (opts.guardDesktopInput) {
+    const inputRule: Rule = {
+      id: "desktop-input-automation",
+      description: "Synthetic mouse or keyboard input, which could press Approve on the AskFirst popup",
+      enabled: true,
+      checks: [],
+    };
+    for (const c of DESKTOP_INPUT_PATTERNS) out.push({ rule: inputRule, on: new Set(c.on), re: new RegExp(c.pattern, "i") });
   }
   return out;
 }

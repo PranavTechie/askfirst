@@ -8,7 +8,9 @@ import {
   defaultConfig,
   effectiveApprovalSeconds,
   loadConfig,
+  notifierSecrets,
   saveConfig,
+  type NotifierSettings,
   type Config,
 } from "./config.js";
 import type { AgentName } from "./extract.js";
@@ -24,6 +26,7 @@ import {
   type AgentTarget,
 } from "./install.js";
 import { readLog } from "./log.js";
+import { DesktopNotifier } from "./notify/desktop.js";
 import { agentLabel, TelegramNotifier } from "./notify/telegram.js";
 import { askfirstHome, cliEntryPath, configPath } from "./paths.js";
 import { redact } from "./redact.js";
@@ -52,6 +55,96 @@ export interface InitOptions {
   agents?: string;
   timeout?: string;
   resetRules?: boolean;
+  provider?: string;
+}
+
+async function setupTelegram(rl: readline.Interface | null, opts: InitOptions, existing: Config | null, out: Out): Promise<NotifierSettings | null> {
+  const existingTg = existing?.notifier?.provider === "telegram" ? existing.notifier.telegram : undefined;
+  // 1. Telegram bot token
+  let token = opts.token ?? process.env.ASKFIRST_TELEGRAM_BOT_TOKEN ?? "";
+  if (!token && rl) {
+    out("Create a bot with @BotFather on Telegram (/newbot) and paste its token.");
+    out("Use a bot that is dedicated to AskFirst: it must not have a webhook or another program reading its updates.");
+    token = await ask(rl, "Bot token", (existingTg?.botToken) ? "keep existing" : undefined);
+    if (token === "keep existing") token = existingTg!.botToken;
+  }
+  if (!token) {
+    out("No bot token. Pass --token or set ASKFIRST_TELEGRAM_BOT_TOKEN.");
+    return null;
+  }
+  let tg = new TelegramNotifier({ botToken: token, chatId: "0" });
+  let botName: string;
+  try {
+    botName = await tg.verify();
+  } catch (e) {
+    out(`Bot check failed: ${(e as Error).message}`);
+    return null;
+  }
+  out(`Bot OK: ${botName}`);
+
+  // 2. Chat ID
+  let chatId = opts.chatId ?? process.env.ASKFIRST_TELEGRAM_CHAT_ID ?? "";
+  if (!chatId && rl) {
+    const def = existingTg?.chatId;
+    out(`Enter your chat ID, or leave it empty and AskFirst will detect it: send any message to ${botName} first.`);
+    chatId = await ask(rl, "Chat ID", def);
+    if (!chatId) {
+      await ask(rl, `Send a message to ${botName} in Telegram now, then press Enter`);
+      const chats = await tg.recentChats();
+      if (chats.length === 0) {
+        out("No messages found. Send /start to the bot and run init again.");
+        return null;
+      }
+      if (chats.length === 1) {
+        chatId = chats[0]!.id;
+        out(`Found chat ${chatId} (${chats[0]!.label}).`);
+      } else {
+        chats.forEach((c, i) => out(`  ${i + 1}) ${c.id}  ${c.label}`));
+        const pick = Number(await ask(rl, "Which one", "1"));
+        const chosen = chats[pick - 1];
+        if (!chosen) {
+          out("Invalid choice.");
+          return null;
+        }
+        chatId = chosen.id;
+      }
+    }
+  }
+  if (!/^-?\d+$/.test(chatId)) {
+    out("A numeric chat ID is required (pass --chat-id).");
+    return null;
+  }
+
+  // 3. Test message. Hooks are only installed if this works.
+  tg = new TelegramNotifier({ botToken: token, chatId });
+  try {
+    await tg.sendTest("✅ AskFirst is connected. Approval requests from your coding agents will appear in this chat.");
+  } catch (e) {
+    out(`Could not send the test message: ${(e as Error).message}`);
+    out("Make sure you have pressed Start in the chat with the bot (or added it to the group). Nothing was installed.");
+    return null;
+  }
+  out("Test message sent. Check Telegram.");
+  return { provider: "telegram", telegram: { botToken: token, chatId, ...(existingTg?.apiBase ? { apiBase: existingTg.apiBase } : {}) } };
+}
+
+async function setupDesktop(out: Out): Promise<NotifierSettings | null> {
+  const d = new DesktopNotifier();
+  try {
+    out(`Desktop popup: ${await d.verify()}`);
+  } catch (e) {
+    out(`Desktop popups are not available: ${(e as Error).message}`);
+    return null;
+  }
+  out("A test popup is opening now. Press Approve in it to continue.");
+  try {
+    await d.sendTest("AskFirst is set up to ask you here before risky agent actions.");
+  } catch (e) {
+    out(`Test popup failed: ${(e as Error).message}. Nothing was installed.`);
+    return null;
+  }
+  out("Test popup approved.");
+  return { provider: "desktop" };
 }
 
 export async function cmdInit(opts: InitOptions, out: Out): Promise<number> {
@@ -69,71 +162,18 @@ export async function cmdInit(opts: InitOptions, out: Out): Promise<number> {
   const interactive = process.stdin.isTTY === true;
   const rl = interactive ? readline.createInterface({ input: process.stdin, output: process.stdout }) : null;
   try {
-    // 1. Telegram bot token
-    let token = opts.token ?? process.env.ASKFIRST_TELEGRAM_BOT_TOKEN ?? "";
-    if (!token && rl) {
-      out("Create a bot with @BotFather on Telegram (/newbot) and paste its token.");
-      out("Use a bot that is dedicated to AskFirst: it must not have a webhook or another program reading its updates.");
-      token = await ask(rl, "Bot token", existing?.notifier?.telegram.botToken ? "keep existing" : undefined);
-      if (token === "keep existing") token = existing!.notifier!.telegram.botToken;
+    // 1. Approval channel
+    let provider = (opts.provider ?? "").trim().toLowerCase();
+    if (!provider) {
+      const def = opts.token || process.env.ASKFIRST_TELEGRAM_BOT_TOKEN ? "telegram" : existing?.notifier?.provider ?? "telegram";
+      provider = rl ? (await ask(rl, "Where should approvals be asked: telegram or desktop (popup on this computer)?", def)).toLowerCase() : def;
     }
-    if (!token) {
-      out("No bot token. Pass --token or set ASKFIRST_TELEGRAM_BOT_TOKEN.");
+    if (provider !== "telegram" && provider !== "desktop") {
+      out(`Unknown provider "${provider}". Use telegram or desktop.`);
       return 1;
     }
-    let tg = new TelegramNotifier({ botToken: token, chatId: "0" });
-    let botName: string;
-    try {
-      botName = await tg.verify();
-    } catch (e) {
-      out(`Bot check failed: ${(e as Error).message}`);
-      return 1;
-    }
-    out(`Bot OK: ${botName}`);
-
-    // 2. Chat ID
-    let chatId = opts.chatId ?? process.env.ASKFIRST_TELEGRAM_CHAT_ID ?? "";
-    if (!chatId && rl) {
-      const def = existing?.notifier?.telegram.chatId;
-      out(`Enter your chat ID, or leave it empty and AskFirst will detect it: send any message to ${botName} first.`);
-      chatId = await ask(rl, "Chat ID", def);
-      if (!chatId) {
-        await ask(rl, `Send a message to ${botName} in Telegram now, then press Enter`);
-        const chats = await tg.recentChats();
-        if (chats.length === 0) {
-          out("No messages found. Send /start to the bot and run init again.");
-          return 1;
-        }
-        if (chats.length === 1) {
-          chatId = chats[0]!.id;
-          out(`Found chat ${chatId} (${chats[0]!.label}).`);
-        } else {
-          chats.forEach((c, i) => out(`  ${i + 1}) ${c.id}  ${c.label}`));
-          const pick = Number(await ask(rl, "Which one", "1"));
-          const chosen = chats[pick - 1];
-          if (!chosen) {
-            out("Invalid choice.");
-            return 1;
-          }
-          chatId = chosen.id;
-        }
-      }
-    }
-    if (!/^-?\d+$/.test(chatId)) {
-      out("A numeric chat ID is required (pass --chat-id).");
-      return 1;
-    }
-
-    // 3. Test message. Hooks are only installed if this works.
-    tg = new TelegramNotifier({ botToken: token, chatId });
-    try {
-      await tg.sendTest("✅ AskFirst is connected. Approval requests from your coding agents will appear in this chat.");
-    } catch (e) {
-      out(`Could not send the test message: ${(e as Error).message}`);
-      out("Make sure you have pressed Start in the chat with the bot (or added it to the group). Nothing was installed.");
-      return 1;
-    }
-    out("Test message sent. Check Telegram.");
+    const notifier = provider === "desktop" ? await setupDesktop(out) : await setupTelegram(rl, opts, existing, out);
+    if (!notifier) return 1;
 
     // 4. Save config
     const approval = opts.timeout ? Number(opts.timeout) : existing?.approvalTimeoutSeconds ?? DEFAULT_APPROVAL_TIMEOUT;
@@ -146,7 +186,7 @@ export async function cmdInit(opts: InitOptions, out: Out): Promise<number> {
       ...base,
       approvalTimeoutSeconds: approval,
       hookTimeoutSeconds: approval + HOOK_TIMEOUT_MARGIN,
-      notifier: { provider: "telegram", telegram: { botToken: token, chatId, ...(base.notifier?.telegram.apiBase ? { apiBase: base.notifier.telegram.apiBase } : {}) } },
+      notifier,
     };
     saveConfig(cfg);
     out(`Saved ${configPath()} (approval wait ${approval}s, hook timeout ${cfg.hookTimeoutSeconds}s).`);
@@ -269,14 +309,14 @@ export function cmdTest(command: string[], opts: TestOptions, out: Out): number 
   }
   const ev = evaluatePayload(agent, { tool_name: tool, tool_input: input, cwd, hook_event_name: "PreToolUse" });
   if (ev.warning) out(`WARNING: ${ev.warning}`);
-  const secrets = ev.cfg.notifier ? [ev.cfg.notifier.telegram.botToken] : [];
+  const secrets = notifierSecrets(ev.cfg.notifier);
   out(`Agent: ${agentLabel(agent)}   Tool: ${tool}`);
   for (const l of ev.summary) out(`  ${redact(l, secrets)}`);
   if (!ev.matches.length) {
     out("Result: PASS (no rule matched; the agent's own permission system decides as usual)");
     return 0;
   }
-  out("Result: WOULD ASK on Telegram");
+  out(`Result: WOULD ASK ${ev.cfg.notifier?.provider === "desktop" ? "in a desktop popup" : "on Telegram"}`);
   for (const r of describeMatches(ev.matches)) out(`  - ${r}`);
   out(`Rules: ${[...new Set(ev.matches.map((m) => m.ruleId))].join(", ")}`);
   out(`Wait: up to ${effectiveApprovalSeconds(ev.cfg)}s, then blocked.`);

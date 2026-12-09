@@ -32,9 +32,14 @@ export interface TelegramSettings {
   apiBase?: string;
 }
 
-export interface NotifierSettings {
-  provider: "telegram";
-  telegram: TelegramSettings;
+export type NotifierSettings =
+  | { provider: "telegram"; telegram: TelegramSettings }
+  /** Native Approve / Reject popup on this computer. */
+  | { provider: "desktop" };
+
+/** Values that must never appear in messages or logs. */
+export function notifierSecrets(n: NotifierSettings | null): string[] {
+  return n?.provider === "telegram" ? [n.telegram.botToken] : [];
 }
 
 export interface Config {
@@ -99,7 +104,10 @@ function validate(v: unknown, p: string): Config {
   let notifier: NotifierSettings | null = null;
   if (o.notifier !== null && o.notifier !== undefined) {
     const n = o.notifier as Record<string, unknown>;
-    if (n.provider !== "telegram") throw new ConfigError(`${p}: notifier.provider must be "telegram"`);
+    if (n.provider === "desktop") {
+      notifier = { provider: "desktop" };
+    } else {
+    if (n.provider !== "telegram") throw new ConfigError(`${p}: notifier.provider must be "telegram" or "desktop"`);
     const t = n.telegram as Record<string, unknown> | undefined;
     if (!t || typeof t.botToken !== "string" || !t.botToken || (typeof t.chatId !== "string" && typeof t.chatId !== "number")) {
       throw new ConfigError(`${p}: notifier.telegram needs botToken and chatId`);
@@ -112,6 +120,7 @@ function validate(v: unknown, p: string): Config {
         ...(typeof t.apiBase === "string" && t.apiBase ? { apiBase: t.apiBase } : {}),
       },
     };
+    }
   }
   const rules = o.rules === undefined ? d.rules : o.rules;
   if (!Array.isArray(rules)) throw new ConfigError(`${p}: rules must be an array`);

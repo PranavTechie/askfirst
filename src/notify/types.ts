@@ -1,6 +1,6 @@
 /**
  * Small provider interface so other channels can be added later.
- * Only Telegram is implemented.
+ * Implemented: Telegram and a native desktop popup.
  */
 
 export interface ApprovalRequest {

@@ -1,6 +1,6 @@
 # AskFirst
 
-AskFirst is a small open-source CLI that checks risky actions from AI coding agents (**Claude Code** and **Codex**) *before they run*. When one matches, it sends you a Telegram message with **Approve** and **Reject** buttons and waits for your answer.
+AskFirst is a small open-source CLI that checks risky actions from AI coding agents (**Claude Code** and **Codex**) *before they run*. When one matches, it asks you to **Approve** or **Reject**, either in a Telegram message or in a native popup on your computer (the `desktop` provider), and waits for your answer.
 
 ```
 ⚠️ AskFirst: approval needed
@@ -18,11 +18,12 @@ Request 3f9a1c0be27d · auto-reject at 14:05:00 (~5 min)
 
 Everything that does not match a rule passes silently, and the agent's own permission system decides as usual.
 
-**Approving on Telegram does not override the agent's own permission checks.** AskFirst only ever adds a "no". It never answers "allow" to the agent. After you approve, Claude Code or Codex still applies its own permission rules and mode, so it may still ask you in the terminal or deny the action itself.
+**Approving does not override the agent's own permission checks.** AskFirst only ever adds a "no". It never answers "allow" to the agent. After you approve, Claude Code or Codex still applies its own permission rules and mode, so it may still ask you in the terminal or deny the action itself.
 
 ## Status
 
 - **Claude Code:** the full flow (`init`, hook, Telegram approve/reject) has been tested on **Windows**. macOS and Linux have not been tested with a real agent yet.
+- **Desktop popup provider:** the popup itself was tested on **Windows** (shown, times out, closing it and pressing Enter both reject, full `check` run blocks on timeout). The macOS (`osascript`) and Linux (`zenity`) popups have **not been tested** on a real machine; only their command lines and result handling are covered by unit tests.
 - **Codex:** support is **experimental and untested**. The hook config follows the Codex docs and source, but it has not been run against a real Codex install.
 
 > **AskFirst is a safety net, not a sandbox.** It cannot prevent every harmful action. See [What it cannot catch](#what-it-cannot-catch). Use it together with read-only database credentials, backups, version control and your agent's own permission settings.
@@ -39,11 +40,31 @@ AskFirst installs itself as a `PreToolUse` [hook](https://code.claude.com/docs/e
 2. If the command runs a local script (`bash x.sh`, `./x.sh`, `python x.py`, `node x.js`, `pwsh -File x.ps1`, `cmd /c x.bat`, `npm run <name>` / `yarn <name>` / `pnpm <name>`), AskFirst reads that file or `package.json` script and checks its contents too. It checks up to 3 levels of nesting.
 3. The actions are matched against the rules in `~/.askfirst/config.json`.
 4. **No match:** AskFirst exits 0 with no output, so nothing changes.
-5. **Match:** AskFirst sends a redacted summary to Telegram and waits.
+5. **Match:** AskFirst sends a redacted summary to Telegram, or shows it in a desktop popup, and waits.
    - **Approve:** exit 0 with no decision. This does **not** override the agent's own permission checks. The agent's normal permission flow continues, so it may still ask you or deny the action itself.
    - **Reject, timeout, network error, bad input, or internal error:** exit code 2. Both agents treat that as "block this tool call" and show the reason to the model.
 
-### Two requests at the same time
+### Desktop popup provider
+
+Choose it with `askfirst init --provider desktop`. No extra packages are installed:
+
+| OS | Popup | Requirement |
+| --- | --- | --- |
+| Windows | WinForms window run by the built-in Windows PowerShell 5.1 (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`) | A logged-in desktop session |
+| macOS | `/usr/bin/osascript` `display dialog` | A logged-in GUI session. Untested |
+| Linux | `zenity --question` from `/usr/bin`, `/bin` or `/usr/local/bin` | `zenity` installed, and `DISPLAY` or `WAYLAND_DISPLAY` set. Untested |
+
+- **Reject is the default.** Enter, Escape and the window's close button all reject. On macOS Reject is the default and cancel button; on Linux `--default-cancel` is used. On Windows the Approve button cannot be reached with the keyboard at all (mouse only) and is disabled for the first 1.2 seconds.
+- **Fails closed.** Closing the popup, the timeout, no display or desktop session, `zenity` missing, the popup failing to start, or any unexpected output means **blocked**.
+- **How the agent is kept from approving it through a shell command:**
+  - The answer is read **only** from the output of the popup process the hook starts itself. There is no file, socket, port, environment variable or pending record that could carry an approval, unlike the Telegram provider's pending files.
+  - On Windows and macOS the popup prints `APPROVE <token>`, where the token is 128 random bits generated for this one request. Anything else, including a bare `APPROVE` or another request's token, is an error and blocks.
+  - The popup programs are started by absolute path, never looked up on `PATH`. The message is passed as base64 (Windows) or as argv (macOS, Linux, with `--no-markup`), never spliced into script source.
+  - While the desktop provider is active, a built-in, always-on rule `desktop-input-automation` asks before anything that can fake mouse or keyboard input: `xdotool`, `ydotool`, `wtype`, `cliclick`, `osascript`, `wscript`/`cscript`, `SendKeys`/`SendInput`, `user32`, UI Automation, `pyautogui`, `pynput`, AutoHotkey, AutoIt, and MCP tools such as `mcp__computer-use__*`. That request itself opens a second popup, which you can reject.
+- **Telegram is still the stronger choice.** The popup runs on the same computer and in the same user session as the agent. See [What it cannot catch](#what-it-cannot-catch).
+- Several popups can be open at once (two agents, parallel tool calls). Each one answers only its own request.
+
+### Two requests at the same time (Telegram)
 
 Telegram allows only one reader of a bot's updates at a time, but several hook processes can be waiting at once (two agents, or parallel tool calls). AskFirst handles this like so:
 
@@ -62,7 +83,8 @@ This behaviour is covered by an automated test against a fake Telegram server. T
 
 - Node.js 18.17 or newer, with `node` on your `PATH`. The hook command is `node "<path>/cli.js" check ...`.
 - Windows, macOS or Linux.
-- A Telegram account and a **dedicated** bot from [@BotFather](https://t.me/BotFather). The bot must not have a webhook, and no other program may read its updates.
+- For the Telegram provider: a Telegram account and a **dedicated** bot from [@BotFather](https://t.me/BotFather). The bot must not have a webhook, and no other program may read its updates.
+- For the desktop provider: a logged-in desktop session. On Linux, `zenity`.
 - Claude Code and/or Codex.
   - For full fail-closed behaviour you need **Claude Code 2.1.295+** and **Codex 0.173.0+**. See [Safety behaviour](#safety-behaviour).
 
@@ -106,7 +128,11 @@ Notes:
 askfirst init
 ```
 
-`init` does the following:
+`init` first asks where approvals should appear: `telegram` or `desktop`. Pass `--provider telegram|desktop` to skip the question.
+
+**Desktop:** `init` opens a test popup. You must press **Approve** in it; if it is rejected, closed, times out or cannot be shown, nothing is installed. Then it continues with steps 4 and 5 below.
+
+**Telegram:**
 
 1. Asks for the bot token and checks it with `getMe`. It refuses a bot that has a webhook.
 2. Asks for your chat ID, or detects it: leave it empty, send any message to the bot, and press Enter.
@@ -121,7 +147,8 @@ askfirst init
 Non-interactive form:
 
 ```sh
-askfirst init --token "$BOT_TOKEN" --chat-id 123456789 --agents claude,codex --timeout 300
+askfirst init --provider telegram --token "$BOT_TOKEN" --chat-id 123456789 --agents claude,codex --timeout 300
+askfirst init --provider desktop --agents claude --timeout 300
 ```
 
 You can also pass the token and chat ID through the `ASKFIRST_TELEGRAM_BOT_TOKEN` and `ASKFIRST_TELEGRAM_CHAT_ID` environment variables.
@@ -150,7 +177,7 @@ The approval wait defaults to **300 s**. The hook timeout written into the agent
 
 | Command | What it does |
 | --- | --- |
-| `askfirst init` | Set up Telegram, send a test message, install hooks |
+| `askfirst init [--provider telegram\|desktop]` | Set up Telegram or desktop popups, test them, install hooks |
 | `askfirst test "rm -rf build"` | Show whether a command would be sent for approval. Nothing is run or sent |
 | `askfirst test --read .env` / `--write PATH` / `--mcp server__tool --args '{...}'` / `--tool NAME --input '{...}'` | Same check for file reads, file writes, MCP calls, or any tool |
 | `askfirst log [-n 50] [--json]` | Recent decisions (approved, rejected, timeout, error, not-configured) |
@@ -200,7 +227,8 @@ Every other tool passes without checks. That includes `Glob`, `Task`, `TodoWrite
 | No rule matches | Passes silently. The agent's own permissions apply |
 | You press Approve | Passes to the agent's own permission flow. It does **not** override the agent's permission checks, so the agent may still ask or deny |
 | You press Reject | **Blocked** |
-| No answer before the deadline | **Blocked**. The message is edited to say so |
+| No answer before the deadline | **Blocked**. The Telegram message is edited to say so; the popup closes itself |
+| Desktop popup closed, Enter or Escape pressed, no display, `zenity` missing, popup failed to start, unexpected popup output | **Blocked** |
 | Telegram unreachable when sending; 3 failed polls in a row; any API error | **Blocked** |
 | AskFirst hits an internal error, unreadable input, or a broken config | **Blocked** (exit 2). A broken config or invalid regex makes AskFirst fall back to the default rules and block every match until you fix it |
 | No notifier configured | Matched actions are **blocked** |
@@ -222,7 +250,7 @@ Sources:
 ## Privacy and secrets
 
 - **No file contents are ever sent.** For file tools, only the path is sent. For `apply_patch`, only the file paths. For scripts, only the script path. MCP arguments named `content`, `text`, `body`, `patch`, `new_string`, etc. are shown as `[omitted]`. Heredoc bodies are removed from commands.
-- Commands, paths and MCP arguments are **redacted** before they are sent to Telegram or written to the log. The redaction covers:
+- Commands, paths and MCP arguments are **redacted** before they are sent to Telegram, shown in a popup, or written to the log. The redaction covers:
   - API keys (OpenAI, Anthropic, GitHub, GitLab, Slack, AWS, Google, Stripe, npm)
   - JWTs, Bearer/Basic tokens, Telegram bot tokens
   - passwords in URLs
@@ -276,7 +304,15 @@ Please read this before relying on AskFirst.
 - **You approve what you see.** The Telegram summary is redacted and may be truncated. If you approve something you didn't read carefully, it runs.
 - **Group chats.** If you use a group chat ID, any member of the group can press Approve.
 - **Redaction is best effort.** Unusual secret formats can still appear in a message or the log.
-- **Telegram is a dependency.** If Telegram is down, matched actions are blocked, which stops the agent. That is on purpose.
+- **The desktop popup shares the computer with the agent.** Anything that can produce real mouse clicks in your session can press Approve. AskFirst asks before the input-automation tools it knows (see [Desktop popup provider](#desktop-popup-provider)), but it cannot catch:
+  - a compiled program, an unknown tool, or a script in a language the patterns don't cover that moves the mouse
+  - a background process started **before** you switched to the desktop provider, or started in a way AskFirst didn't see
+  - on Windows, any process at the same integrity level can send input to the popup; on Linux under X11, any X client can
+  - you clicking Approve by reflex. The popup steals focus, so a keystroke meant for your editor lands on Reject, but a stray click on Approve counts.
+
+  If an agent may run untrusted code, use the Telegram provider: approval then happens on another device.
+- **The popup needs a desktop.** Over SSH, in a container, in a service session or with the screen locked, it cannot be shown or answered, so every matched action is blocked until it times out.
+- **Telegram is a dependency** when you use it. If Telegram is down, matched actions are blocked, which stops the agent. That is on purpose.
 - **False positives.** Some harmless commands match, e.g. `docker rm -f`, or an `echo` that mentions `rm -rf`. Edit the rules to fit your work.
 
 **Recommendations:**
@@ -308,7 +344,7 @@ The compiled output in `dist/src` is committed, so that installing from the GitH
 
 The only runtime dependency is Node's standard library. Dev dependencies are `typescript` and `@types/node`.
 
-The notification channel sits behind a small interface (`src/notify/types.ts`: `verify`, `sendTest`, `requestApproval`). Only Telegram is implemented.
+The notification channel sits behind a small interface (`src/notify/types.ts`: `verify`, `sendTest`, `requestApproval`). Telegram and the desktop popup (`src/notify/desktop.ts`) are implemented.
 
 ## License
 

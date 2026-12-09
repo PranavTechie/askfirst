@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { ConfigError, defaultConfig, effectiveApprovalSeconds, loadConfig, type Config } from "./config.js";
+import { ConfigError, defaultConfig, effectiveApprovalSeconds, loadConfig, notifierSecrets, type Config } from "./config.js";
 import { extract, type AgentName, type HookPayload } from "./extract.js";
 import { appendLog, type LogEntry, type LoggedDecision } from "./log.js";
 import { createNotifier } from "./notify/index.js";
@@ -71,12 +71,12 @@ export function evaluatePayload(agent: AgentName, payload: HookPayload): Evaluat
   const ex = extract(agent, payload);
   let compiled;
   try {
-    compiled = compileRules(cfg.rules, protectedPaths());
+    compiled = compileRules(cfg.rules, protectedPaths(), { guardDesktopInput: cfg.notifier?.provider === "desktop" });
   } catch (e) {
     if (!(e instanceof RuleError)) throw e;
     warning = `AskFirst rule error (${e.message}). Using default rules; matched actions are blocked until the config is fixed.`;
     cfg = { ...cfg, notifier: null, rules: defaultConfig().rules };
-    compiled = compileRules(cfg.rules, protectedPaths());
+    compiled = compileRules(cfg.rules, protectedPaths(), { guardDesktopInput: cfg.notifier?.provider === "desktop" });
   }
   if (warning) cfg = { ...cfg, notifier: null };
   return { ...ex, matches: evaluate(ex.actions, compiled), warning, cfg };
@@ -100,7 +100,8 @@ export async function runCheck(agent: AgentName, io: CheckIO): Promise<number> {
   }
 
   const cfg = ev.cfg;
-  const secrets = cfg.notifier ? [cfg.notifier.telegram.botToken] : [];
+  const secrets = notifierSecrets(cfg.notifier);
+  const channel = cfg.notifier?.provider === "desktop" ? "the desktop popup" : "Telegram";
   const reasons = describeMatches(ev.matches);
   const summary = ev.summary.map((l) => truncate(redact(l, secrets), 700));
   const cwd = redact(ev.cwd, secrets);
@@ -165,13 +166,13 @@ export async function runCheck(agent: AgentName, io: CheckIO): Promise<number> {
     });
     clearTimeout(watchdog);
     if (result.decision === "approved") {
-      log("approved", true, result.by ? `approved by Telegram user ${result.by}` : undefined);
+      log("approved", true, result.by ? `approved via ${cfg.notifier.provider === "desktop" ? result.by : `Telegram user ${result.by}`}` : undefined);
       // No output: the agent's own permission system still decides as usual.
       return EXIT_PASS;
     }
     if (result.decision === "rejected") {
-      log("rejected", false, result.by ? `rejected by Telegram user ${result.by}` : undefined);
-      return block("the user rejected this action on Telegram.");
+      log("rejected", false, result.by ? `rejected via ${cfg.notifier.provider === "desktop" ? result.by : `Telegram user ${result.by}`}` : undefined);
+      return block(`the user rejected this action in ${channel}.`);
     }
     log("timeout", false, `no answer within ${waitSeconds}s`);
     return block(`no approval arrived within ${waitSeconds} seconds.`);

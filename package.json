@@ -17,7 +17,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test dist/test/rules.test.js dist/test/precision.test.js dist/test/install.test.js dist/test/check-e2e.test.js",
+    "test": "npm run build && node --test dist/test/rules.test.js dist/test/precision.test.js dist/test/desktop.test.js dist/test/install.test.js dist/test/check-e2e.test.js",
     "prepublishOnly": "npm test"
   },
   "keywords": [

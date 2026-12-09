@@ -24,6 +24,10 @@ export function migrateRules(rules, fromVersion) {
             : r.checks,
     }));
 }
+/** Values that must never appear in messages or logs. */
+export function notifierSecrets(n) {
+    return n?.provider === "telegram" ? [n.telegram.botToken] : [];
+}
 export const DEFAULT_APPROVAL_TIMEOUT = 300;
 /** Margin between the approval wait and the agent's hook timeout. */
 export const HOOK_TIMEOUT_MARGIN = 60;
@@ -74,20 +78,25 @@ function validate(v, p) {
     let notifier = null;
     if (o.notifier !== null && o.notifier !== undefined) {
         const n = o.notifier;
-        if (n.provider !== "telegram")
-            throw new ConfigError(`${p}: notifier.provider must be "telegram"`);
-        const t = n.telegram;
-        if (!t || typeof t.botToken !== "string" || !t.botToken || (typeof t.chatId !== "string" && typeof t.chatId !== "number")) {
-            throw new ConfigError(`${p}: notifier.telegram needs botToken and chatId`);
+        if (n.provider === "desktop") {
+            notifier = { provider: "desktop" };
         }
-        notifier = {
-            provider: "telegram",
-            telegram: {
-                botToken: t.botToken,
-                chatId: String(t.chatId),
-                ...(typeof t.apiBase === "string" && t.apiBase ? { apiBase: t.apiBase } : {}),
-            },
-        };
+        else {
+            if (n.provider !== "telegram")
+                throw new ConfigError(`${p}: notifier.provider must be "telegram" or "desktop"`);
+            const t = n.telegram;
+            if (!t || typeof t.botToken !== "string" || !t.botToken || (typeof t.chatId !== "string" && typeof t.chatId !== "number")) {
+                throw new ConfigError(`${p}: notifier.telegram needs botToken and chatId`);
+            }
+            notifier = {
+                provider: "telegram",
+                telegram: {
+                    botToken: t.botToken,
+                    chatId: String(t.chatId),
+                    ...(typeof t.apiBase === "string" && t.apiBase ? { apiBase: t.apiBase } : {}),
+                },
+            };
+        }
     }
     const rules = o.rules === undefined ? d.rules : o.rules;
     if (!Array.isArray(rules))

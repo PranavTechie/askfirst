@@ -4,11 +4,11 @@ import { parseArgs } from "node:util";
 import { EXIT_BLOCK, readStdin, runCheck } from "./check.js";
 import { cmdInit, cmdLog, cmdTest, cmdUninstall } from "./commands.js";
 import { packageRoot } from "./paths.js";
-const HELP = `AskFirst: ask a human on Telegram before Claude Code or Codex runs a risky action.
+const HELP = `AskFirst: ask a human (Telegram or a desktop popup) before Claude Code or Codex runs a risky action.
 
 Usage:
-  askfirst init [--token T] [--chat-id ID] [--agents claude,codex] [--timeout SECONDS] [--reset-rules]
-      Set up the Telegram bot, send a test message, install PreToolUse hooks
+  askfirst init [--provider telegram|desktop] [--token T] [--chat-id ID] [--agents claude,codex] [--timeout SECONDS] [--reset-rules]
+      Choose Telegram or desktop popups, test them, install PreToolUse hooks
       (existing settings are backed up and merged, never replaced).
   askfirst test "<command>" [--cwd DIR] [--agent claude|codex]
   askfirst test --read PATH | --write PATH | --mcp TOOL [--args JSON] | --tool NAME --input JSON
@@ -51,6 +51,7 @@ async function main(argv) {
             const { values } = parseArgs({
                 args: rest,
                 options: {
+                    provider: { type: "string" },
                     token: { type: "string" },
                     "chat-id": { type: "string" },
                     agents: { type: "string" },
@@ -58,7 +59,7 @@ async function main(argv) {
                     "reset-rules": { type: "boolean" },
                 },
             });
-            return cmdInit({ token: values.token, chatId: values["chat-id"], agents: values.agents, timeout: values.timeout, resetRules: values["reset-rules"] }, out);
+            return cmdInit({ provider: values.provider, token: values.token, chatId: values["chat-id"], agents: values.agents, timeout: values.timeout, resetRules: values["reset-rules"] }, out);
         }
         case "test": {
             const { values, positionals } = parseArgs({
