@@ -1,7 +1,7 @@
 {
   "name": "askfirst-cli",
   "version": "0.1.0",
-  "description": "Ask a human on Telegram before Claude Code or Codex runs a risky action.",
+  "description": "Ask a human (Telegram or a desktop popup) before Claude Code or Codex runs a risky action.",
   "license": "MIT",
   "type": "module",
   "bin": {
